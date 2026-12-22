@@ -41,6 +41,8 @@ import java.util.Optional;
 import io.fabric8.kubernetes.api.model.ConditionBuilder;
 import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
+import io.fabric8.kubernetes.api.model.LabelSelector;
+import io.fabric8.kubernetes.api.model.LabelSelectorBuilder;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
@@ -217,6 +219,7 @@ class ClusterInitStepTest {
     // The Workload of a suspended cluster is released even without its queue label
     stubWorkloadRead(mockClient, null);
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(null);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
     ServiceResource<Service> serviceResource = mock(ServiceResource.class);
     when(serviceResource.forceConflicts()).thenReturn(serviceApplicable);
@@ -604,6 +607,7 @@ class ClusterInitStepTest {
     // The master was requested by a previous reconcile whose status update did not land
     KubernetesClient mockClient = mock(KubernetesClient.class, RETURNS_DEEP_STUBS);
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(masterStatefulSetSpec);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
     ServiceResource<Service> serviceResource = mock(ServiceResource.class);
     when(serviceResource.forceConflicts()).thenReturn(serviceApplicable);
@@ -640,6 +644,95 @@ class ClusterInitStepTest {
     verify(mockClient.apps().statefulSets()).resource(masterStatefulSetSpec);
     verify(mockClient.apps().statefulSets()).resource(workerStatefulSetSpec);
     verify(statefulSetApplicable, times(2)).serverSideApply();
+  }
+
+  @Test
+  void reappliedStatefulSetsKeepTheLiveSelectors() {
+    // Created by 1.1.0 or older, whose selectors match the role label only, and applied again
+    // because the status update to RunningHealthy failed
+    StatefulSet liveMaster = statefulSet("cluster1-master", roleSelector("master"));
+    StatefulSet liveWorker = statefulSet("cluster1-worker", roleSelector("worker"));
+    SparkClusterStatusRecorder recorder = mock(SparkClusterStatusRecorder.class);
+
+    List<StatefulSet> applied =
+        applyStatefulSets(
+            statefulSet("cluster1-master", clusterSelector("master")),
+            statefulSet("cluster1-worker", clusterSelector("worker")),
+            liveMaster,
+            liveWorker,
+            recorder);
+
+    Assertions.assertEquals(2, applied.size());
+    Assertions.assertEquals(
+        liveMaster.getSpec().getSelector(), applied.get(0).getSpec().getSelector());
+    Assertions.assertEquals(
+        liveWorker.getSpec().getSelector(), applied.get(1).getSpec().getSelector());
+    ArgumentCaptor<ClusterStatus> statusCaptor = ArgumentCaptor.forClass(ClusterStatus.class);
+    verify(recorder).persistStatus(any(), statusCaptor.capture());
+    Assertions.assertEquals(
+        ClusterStateSummary.RunningHealthy,
+        statusCaptor.getValue().getCurrentState().getCurrentStateSummary());
+  }
+
+  @Test
+  void newStatefulSetsGetTheClusterNameSelectors() {
+    StatefulSet desiredMaster = statefulSet("cluster1-master", clusterSelector("master"));
+    StatefulSet desiredWorker = statefulSet("cluster1-worker", clusterSelector("worker"));
+
+    List<StatefulSet> applied =
+        applyStatefulSets(
+            desiredMaster, desiredWorker, null, null, mock(SparkClusterStatusRecorder.class));
+
+    Assertions.assertEquals(List.of(desiredMaster, desiredWorker), applied);
+  }
+
+  /** Reconciles an unsuspended Submitted cluster and returns the StatefulSets it applied. */
+  @SuppressWarnings("unchecked")
+  private List<StatefulSet> applyStatefulSets(
+      StatefulSet desiredMaster,
+      StatefulSet desiredWorker,
+      StatefulSet liveMaster,
+      StatefulSet liveWorker,
+      SparkClusterStatusRecorder recorder) {
+    ClusterInitStep clusterInitStep = new ClusterInitStep();
+    SparkClusterContext mockContext = mock(SparkClusterContext.class);
+    SparkCluster cluster = buildCluster();
+    KubernetesClient mockClient = mock(KubernetesClient.class, RETURNS_DEEP_STUBS);
+    stubWorkloadRead(mockClient, null);
+    when(mockClient.resource(desiredMaster).get()).thenReturn(liveMaster);
+    when(mockClient.resource(desiredWorker).get()).thenReturn(liveWorker);
+    ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
+    ServiceResource<Service> serviceResource = mock(ServiceResource.class);
+    when(serviceResource.forceConflicts()).thenReturn(serviceApplicable);
+    when(mockClient.services().resource(any(Service.class))).thenReturn(serviceResource);
+    ServerSideApplicable<StatefulSet> statefulSetApplicable = mock(ServerSideApplicable.class);
+    RollableScalableResource<StatefulSet> statefulSetResource =
+        mock(RollableScalableResource.class);
+    when(statefulSetResource.forceConflicts()).thenReturn(statefulSetApplicable);
+    when(mockClient.apps().statefulSets().resource(any(StatefulSet.class)))
+        .thenReturn(statefulSetResource);
+    ServerSideApplicable<NetworkPolicy> networkPolicyApplicable = mock(ServerSideApplicable.class);
+    Resource<NetworkPolicy> networkPolicyResource = mock(Resource.class);
+    when(networkPolicyResource.forceConflicts()).thenReturn(networkPolicyApplicable);
+    when(mockClient.network().networkPolicies().resource(any(NetworkPolicy.class)))
+        .thenReturn(networkPolicyResource);
+    when(mockContext.getResource()).thenReturn(cluster);
+    when(mockContext.getClient()).thenReturn(mockClient);
+    when(mockContext.getMasterServiceSpec()).thenReturn(service("cluster1-master-svc"));
+    when(mockContext.getWorkerServiceSpec()).thenReturn(service("cluster1-worker-svc"));
+    when(mockContext.getMasterStatefulSetSpec()).thenReturn(desiredMaster);
+    when(mockContext.getWorkerStatefulSetSpec()).thenReturn(desiredWorker);
+    when(mockContext.getWorkerNetworkPolicySpec()).thenReturn(networkPolicy("cluster1-worker"));
+    when(mockContext.getHorizontalPodAutoscalerSpec()).thenReturn(Optional.empty());
+    when(mockContext.getPodDisruptionBudgetSpec()).thenReturn(Optional.empty());
+
+    Assertions.assertEquals(
+        ReconcileProgress.completeAndDefaultRequeue(),
+        clusterInitStep.reconcile(mockContext, recorder));
+    ArgumentCaptor<StatefulSet> captor = ArgumentCaptor.forClass(StatefulSet.class);
+    verify(mockClient.apps().statefulSets(), times(2)).resource(captor.capture());
+    verify(statefulSetApplicable, times(2)).serverSideApply();
+    return captor.getAllValues();
   }
 
   @Test
@@ -729,6 +822,7 @@ class ClusterInitStepTest {
     when(mockClient.scheduling().v1().priorityClasses().list())
         .thenReturn(new PriorityClassList());
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(null);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     when(mockClient.resource(any(Workload.class)).get()).thenReturn(admittedWorkload(cluster));
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
     ServiceResource<Service> serviceResource = mock(ServiceResource.class);
@@ -809,6 +903,7 @@ class ClusterInitStepTest {
     // The master was requested by a previous reconcile whose status update did not land
     KubernetesClient mockClient = mock(KubernetesClient.class, RETURNS_DEEP_STUBS);
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(masterStatefulSetSpec);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     // The Workload is gone meanwhile, e.g. evicted and deleted, so no flavor is applied
     stubWorkloadRead(mockClient, null);
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
@@ -888,6 +983,7 @@ class ClusterInitStepTest {
     cluster.getSpec().setSuspend(true);
     KubernetesClient mockClient = mock(KubernetesClient.class, RETURNS_DEEP_STUBS);
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(null);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
     ServiceResource<Service> serviceResource = mock(ServiceResource.class);
     when(serviceResource.forceConflicts()).thenReturn(serviceApplicable);
@@ -1246,6 +1342,7 @@ class ClusterInitStepTest {
     Toleration spot = new Toleration("NoSchedule", "spot", "Exists", null, null);
     KubernetesClient mockClient = mock(KubernetesClient.class, RETURNS_DEEP_STUBS);
     when(mockClient.resource(masterStatefulSetSpec).get()).thenReturn(masterStatefulSetSpec);
+    when(mockClient.resource(workerStatefulSetSpec).get()).thenReturn(null);
     Resource<Workload> workload = stubWorkloadRead(mockClient, admitted);
     stubFlavorRead(mockClient, flavor("spot-flavor", Map.of("pool", "spot"), List.of(spot)));
     ServerSideApplicable<Service> serviceApplicable = mock(ServerSideApplicable.class);
@@ -1488,6 +1585,31 @@ class ClusterInitStepTest {
         .withNewSpec()
         .withReplicas(1)
         .endSpec()
+        .build();
+  }
+
+  private static StatefulSet statefulSet(String name, LabelSelector selector) {
+    return new StatefulSetBuilder(statefulSet(name))
+        .editSpec()
+        .withSelector(selector)
+        .endSpec()
+        .build();
+  }
+
+  private static LabelSelector roleSelector(String role) {
+    return new LabelSelectorBuilder()
+        .withMatchLabels(Map.of(Constants.LABEL_SPARK_ROLE_NAME, role))
+        .build();
+  }
+
+  private static LabelSelector clusterSelector(String role) {
+    return new LabelSelectorBuilder()
+        .withMatchLabels(
+            Map.of(
+                Constants.LABEL_SPARK_ROLE_NAME,
+                role,
+                Constants.LABEL_SPARK_CLUSTER_NAME,
+                "cluster1"))
         .build();
   }
 

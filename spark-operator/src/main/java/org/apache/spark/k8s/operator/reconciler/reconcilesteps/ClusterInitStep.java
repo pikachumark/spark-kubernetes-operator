@@ -35,6 +35,7 @@ import java.util.Optional;
 
 import io.fabric8.kubernetes.api.model.Service;
 import io.fabric8.kubernetes.api.model.apps.StatefulSet;
+import io.fabric8.kubernetes.api.model.apps.StatefulSetBuilder;
 import io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicy;
 import io.fabric8.kubernetes.client.KubernetesClientException;
 import lombok.extern.slf4j.Slf4j;
@@ -112,7 +113,7 @@ public final class ClusterInitStep extends ClusterReconcileStep {
       context.getClient().services().resource(masterService).forceConflicts().serverSideApply();
       Service workerService = context.getWorkerServiceSpec();
       context.getClient().services().resource(workerService).forceConflicts().serverSideApply();
-      StatefulSet masterStatefulSet = context.getMasterStatefulSetSpec();
+      StatefulSet masterStatefulSet = keepLiveSelector(context, context.getMasterStatefulSetSpec());
       context
           .getClient()
           .apps()
@@ -120,7 +121,7 @@ public final class ClusterInitStep extends ClusterReconcileStep {
           .resource(masterStatefulSet)
           .forceConflicts()
           .serverSideApply();
-      StatefulSet workerStatefulSet = context.getWorkerStatefulSetSpec();
+      StatefulSet workerStatefulSet = keepLiveSelector(context, context.getWorkerStatefulSetSpec());
       context
           .getClient()
           .apps()
@@ -259,6 +260,30 @@ public final class ClusterInitStep extends ClusterReconcileStep {
     }
     return KueueWorkloadUtils.holdForAdmission(
         context, KueueWorkloadFactory.buildWorkload(cluster), "master and workers");
+  }
+
+  /**
+   * Keeps the selector of a StatefulSet which already exists, since {@code spec.selector} of a
+   * StatefulSet is immutable. A StatefulSet is applied again while its cluster is still
+   * initializing, e.g. when the status update to RunningHealthy failed, and one created by 1.1.0 or
+   * older selects its pods by the role label only. The pod template carries both the role and the
+   * cluster name labels, so the selector of the live StatefulSet still matches its pods.
+   *
+   * @param context The SparkClusterContext for the cluster.
+   * @param desired The StatefulSet to apply.
+   * @return The StatefulSet to apply, with the selector of the live one if it exists.
+   * @throws KubernetesClientException if the lookup fails.
+   */
+  private static StatefulSet keepLiveSelector(SparkClusterContext context, StatefulSet desired) {
+    StatefulSet live = context.getClient().resource(desired).get();
+    if (live == null || live.getSpec() == null || live.getSpec().getSelector() == null) {
+      return desired;
+    }
+    return new StatefulSetBuilder(desired)
+        .editSpec()
+        .withSelector(live.getSpec().getSelector())
+        .endSpec()
+        .build();
   }
 
   /**

@@ -63,6 +63,16 @@ affect building the project, CI, tests or examples.
   and so are the resources which the feature steps of `spark.kubernetes.driver.pod.featureSteps`
   return with another namespace. There is no way to restore the previous behavior.
 
+### SparkCluster
+
+- Since 1.2.0, the selectors of the master and worker StatefulSets match the
+  `spark.operator/spark-cluster-name` label as well as `spark-role`, so the StatefulSets of two
+  `SparkCluster`s in one namespace no longer select each other's pods. Since the selector of a
+  StatefulSet is immutable, only a `SparkCluster` created after the upgrade gets the new
+  selectors. An existing one keeps its StatefulSets and their selectors, and gets the new ones
+  when it is suspended and resumed with [`spec.suspend`](spark_custom_resources.md#suspend),
+  which recreates them. There is no way to restore the previous selectors.
+
 ## Upgrading from 1.0 to 1.1
 
 ### Kubernetes and CRDs
